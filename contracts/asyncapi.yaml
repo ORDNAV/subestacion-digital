@@ -1,0 +1,483 @@
+asyncapi: 3.0.0
+
+info:
+  title: Subestación Digital — Canal MQTT en Tiempo Real
+  version: 1.1.0
+  description: |
+    ## Alcance
+
+    Este contrato cubre el canal **en vivo**. El histórico y el catálogo se sirven
+    por REST; ver `openapi.yaml`.
+
+    ## Patrón de consumo esperado
+
+    1. Suscribirse a `sdt/v1/system/status` y a `sdt/v1/+/+/birth` **antes** de
+       cargar el catálogo REST. Así no se pierden eventos durante el arranque.
+    2. Cargar `GET /v1/assets/topology` y el histórico necesario.
+    3. Suscribirse a los tópicos de telemetría que la vista necesite.
+    4. Reconciliar: descartar mensajes en vivo con `ts` anterior al último punto
+       del histórico ya cargado.
+
+    ## Estructura de tópicos
+
+        sdt/v1/{division}/{substation}/{feeder}/{transformer}/{service}/{channel}
+
+    Los niveles se omiten según el activo. `sdt` = Subestación Digital Telemetría.
+    Todos los niveles usan los mismos identificadores que la API REST, de modo que
+    un ID obtenido por REST se puede convertir en un tópico sin traducción.
+
+    ## Ciclo de vida (birth / death)
+
+    Inspirado en Sparkplug B pero simplificado. Cada publicador emite un mensaje
+    `birth` retenido al conectarse, declarando qué métricas va a publicar, y
+    registra un Last Will and Testament en `death`. El cliente web puede así
+    distinguir "el activo no existe", "existe pero está callado" y "existe y
+    reporta" sin sondear.
+
+    ## Calidad de servicio
+
+    | Canal        | QoS | Retenido | Justificación                                    |
+    |--------------|-----|----------|--------------------------------------------------|
+    | `telemetry`  | 0   | no       | Alta frecuencia; una muestra perdida es inocua.  |
+    | `birth`      | 1   | sí       | Un suscriptor nuevo debe recibirlo de inmediato. |
+    | `death`      | 1   | sí       | Registrado como LWT del publicador.              |
+    | `events`     | 1   | no       | Una alarma perdida no es aceptable.              |
+    | `health`     | 1   | sí       | El último estado conocido siempre debe existir.  |
+    | `status`     | 1   | sí       | Estado global del sistema.                       |
+
+    Nunca uses QoS 2: el costo del handshake de cuatro fases no se justifica y los
+    consumidores son idempotentes por diseño (todos los mensajes llevan `seq`).
+
+defaultContentType: application/json
+
+servers:
+  mosquitto:
+    host: "localhost:1883"
+    protocol: mqtt
+    protocolVersion: "5.0"
+    description: Broker local (docker compose)
+  mosquitto-ws:
+    host: "localhost:9001"
+    protocol: ws
+    description: >-
+      Puerto WebSocket. Es el que debe usar el visualizador web: MQTT sobre TCP
+      puro no es alcanzable desde el navegador.
+
+channels:
+
+  serviceTelemetry:
+    address: "sdt/v1/{division}/{substation}/{feeder}/{transformer}/{service}/telemetry"
+    title: Telemetría de servicio de baja tensión
+    description: >-
+      Publicado al decodificar una trama GWH00-79. Cadencia nominal 15 min por
+      servicio, no sincronizada entre servicios.
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+      feeder: { $ref: "#/components/parameters/feeder" }
+      transformer: { $ref: "#/components/parameters/transformer" }
+      service: { $ref: "#/components/parameters/service" }
+    messages:
+      serviceSample: { $ref: "#/components/messages/ServiceSample" }
+
+  transformerTelemetry:
+    address: "sdt/v1/{division}/{substation}/{feeder}/{transformer}/telemetry"
+    title: Telemetría de transformador de distribución
+    description: Cadencia nominal 1 min. Origen mixto DNP3 + modelo térmico.
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+      feeder: { $ref: "#/components/parameters/feeder" }
+      transformer: { $ref: "#/components/parameters/transformer" }
+    messages:
+      transformerSample: { $ref: "#/components/messages/TransformerSample" }
+
+  feederTelemetry:
+    address: "sdt/v1/{division}/{substation}/{feeder}/telemetry"
+    title: Telemetría de alimentador de media tensión
+    description: Cadencia nominal 5 s. Origen DNP3 clase 0/1.
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+      feeder: { $ref: "#/components/parameters/feeder" }
+    messages:
+      feederSample: { $ref: "#/components/messages/FeederSample" }
+
+  linkHealth:
+    address: "sdt/v1/{division}/{substation}/{feeder}/{transformer}/{service}/health"
+    title: Salud del enlace celular de la Tarjeta de Escalamiento
+    description: >-
+      Retenido. Se publica ante cualquier transición de estado y como latido cada
+      5 min. Es el primer modo de falla implementado del sistema.
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+      feeder: { $ref: "#/components/parameters/feeder" }
+      transformer: { $ref: "#/components/parameters/transformer" }
+      service: { $ref: "#/components/parameters/service" }
+    messages:
+      linkHealth: { $ref: "#/components/messages/LinkHealth" }
+
+  events:
+    address: "sdt/v1/{division}/{substation}/events"
+    title: Eventos y alarmas
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+    messages:
+      event: { $ref: "#/components/messages/Event" }
+
+  birth:
+    address: "sdt/v1/{division}/{substation}/birth"
+    title: Anuncio de nacimiento del publicador
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+    messages:
+      birth: { $ref: "#/components/messages/Birth" }
+
+  death:
+    address: "sdt/v1/{division}/{substation}/death"
+    title: Last Will and Testament del publicador
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+      substation: { $ref: "#/components/parameters/substation" }
+    messages:
+      death: { $ref: "#/components/messages/Death" }
+
+  systemStatus:
+    address: "sdt/v1/system/status"
+    title: Estado global del simulador
+    messages:
+      systemStatus: { $ref: "#/components/messages/SystemStatus" }
+
+  rawFrames:
+    address: "sdt/v1/{division}/raw/gwh0079"
+    title: Tramas GWH00-79 crudas
+    description: |
+      Canal de diagnóstico. Publica la trama de 12 bytes en hexadecimal antes de
+      decodificar, incluidas las que fallan el checksum.
+
+      Existe por una razón concreta: permite demostrar ante CFE que el pipeline
+      es fiel a la especificación, y permite depurar discrepancias de codec sin
+      instrumentar el simulador. No lo consumas en la vista principal.
+    parameters:
+      division: { $ref: "#/components/parameters/division" }
+    messages:
+      rawFrame: { $ref: "#/components/messages/RawFrame" }
+
+operations:
+  receiveServiceTelemetry:
+    action: receive
+    channel: { $ref: "#/channels/serviceTelemetry" }
+  receiveTransformerTelemetry:
+    action: receive
+    channel: { $ref: "#/channels/transformerTelemetry" }
+  receiveFeederTelemetry:
+    action: receive
+    channel: { $ref: "#/channels/feederTelemetry" }
+  receiveLinkHealth:
+    action: receive
+    channel: { $ref: "#/channels/linkHealth" }
+  receiveEvents:
+    action: receive
+    channel: { $ref: "#/channels/events" }
+  receiveBirth:
+    action: receive
+    channel: { $ref: "#/channels/birth" }
+  receiveDeath:
+    action: receive
+    channel: { $ref: "#/channels/death" }
+  receiveSystemStatus:
+    action: receive
+    channel: { $ref: "#/channels/systemStatus" }
+  receiveRawFrames:
+    action: receive
+    channel: { $ref: "#/channels/rawFrames" }
+
+components:
+
+  parameters:
+    division:
+      description: División CFE en minúsculas con guiones. Ej. `valle-de-mexico-norte`.
+    substation:
+      description: ID de subestación. Ej. `SE-VMN-01`.
+    feeder:
+      description: ID de alimentador. Ej. `ALM-VMN-0142`.
+    transformer:
+      description: ID de transformador. Ej. `TR-VMN-0142-03`.
+    service:
+      description: ID de servicio. Ej. `SRV-VMN-0142-03-017`.
+
+  schemas:
+
+    Envelope:
+      type: object
+      description: Campos comunes a todo mensaje de telemetría.
+      required: [ts, seq, asset_id]
+      properties:
+        ts:
+          type: string
+          format: date-time
+          description: >-
+            Momento de la MEDICIÓN, no de la publicación. Si la trama llegó
+            retrasada, `ts` refleja el instante original.
+        ingested_ts:
+          type: string
+          format: date-time
+          description: >-
+            Momento en que el gateway procesó el dato. La diferencia con `ts` es
+            la latencia real del enlace; sirve para detectar backhaul degradado.
+        seq:
+          type: integer
+          description: >-
+            Contador monótono por publicador. Un salto indica pérdida de mensajes;
+            un retroceso indica reinicio del publicador.
+        asset_id: { type: string }
+        quality:
+          type: string
+          enum: [good, uncertain, bad, stale]
+          default: good
+          description: >-
+            Semántica OPC UA. `uncertain` = el dato existe pero el modelo o el
+            enlace lo degradaron. Nunca descartes silenciosamente lo no-`good`:
+            represéntalo.
+
+    ServiceSample:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            meter_serial: { type: string, example: "T42B75" }
+            frame_state:
+              type: integer
+              minimum: 1
+              maximum: 14
+              description: >-
+                Estado ancla de la ráfaga que originó esta muestra. Siempre 2
+                (Lectura Acumulada). Se conserva por compatibilidad con 1.0.0;
+                para saber qué estados contribuyeron realmente, usa
+                `frame_states`.
+            frame_states:
+              type: array
+              items: { type: integer, minimum: 1, maximum: 14 }
+              description: |
+                Estados GWH00-79 que se fusionaron en esta muestra (Apéndice B).
+
+                Una ráfaga de una tarjeta son varias tramas —Estado 2 energía,
+                Estado 3 fase A, Estado 4 fase C— que describen la MISMA muestra
+                del mismo servicio en el mismo instante. El gateway las fusiona
+                en un solo objeto, así que el visualizador no tiene que
+                reensamblarlas.
+
+                Si falta alguno, la muestra es parcial: los campos
+                correspondientes se **omiten** —nunca se envían en cero— y
+                `quality` pasa a `uncertain`. Distinguir "sin dato" de "cero" es
+                la diferencia entre un balance energético correcto y uno que
+                acusa de robo a un medidor que solo tuvo mala cobertura.
+
+                Los medidores monofásicos no emiten el Estado 4; una ráfaga
+                completa suya es `[2, 3]`.
+              example: [2, 3, 4]
+            e_active_kwh: { type: number }
+            e_reactive_kvarh: { type: number }
+            v_a: { type: number, description: "Volts, fase A" }
+            v_b: { type: number }
+            v_c: { type: number }
+            i_a: { type: number, description: "Amperes, fase A" }
+            i_b: { type: number }
+            i_c: { type: number }
+            p_a: { type: number, description: "Watts, fase A" }
+            p_b: { type: number }
+            p_c: { type: number }
+            freq_a: { type: number }
+            demand_kw: { type: number }
+            relay_open:
+              type: boolean
+              description: Estado del relevador de corte y reconexión.
+            rssi_dbm: { type: number }
+
+    TransformerSample:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            load_kva: { type: number }
+            load_pu:
+              type: number
+              description: Carga por unidad respecto a la capacidad nominal.
+            i_lv_a: { type: number }
+            v_lv_v: { type: number }
+            ambient_c: { type: number }
+            top_oil_c: { type: number }
+            top_oil_source:
+              type: string
+              enum: [measured, estimated]
+              description: >-
+                CRÍTICO para el visualizador: `estimated` debe distinguirse
+                visualmente de `measured`. Solo una muestra de la flota lleva
+                termopar; el resto lo infiere el modelo.
+            hotspot_c:
+              type: number
+              description: Punto caliente. Siempre estimado — nunca se mide en campo.
+            aging_factor: { type: number }
+            model_version: { type: string }
+
+    FeederSample:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            v_ab_kv: { type: number }
+            v_bc_kv: { type: number }
+            v_ca_kv: { type: number }
+            i_a: { type: number }
+            i_b: { type: number }
+            i_c: { type: number }
+            p_mw: { type: number }
+            q_mvar: { type: number }
+            pf: { type: number }
+            freq_hz: { type: number }
+            breaker_closed: { type: boolean }
+            tap_position: { type: integer }
+            dnp3_class:
+              type: integer
+              enum: [0, 1, 2, 3]
+              description: Clase DNP3 de la que provino este dato.
+
+    LinkHealth:
+      type: object
+      required: [service_id, state, ts]
+      properties:
+        ts: { type: string, format: date-time }
+        service_id: { type: string }
+        meter_serial: { type: string }
+        state:
+          type: string
+          enum: [online, degraded, offline, never_seen]
+        rssi_dbm: { type: number, nullable: true }
+        frame_loss_pct: { type: number }
+        checksum_errors_1h: { type: integer }
+        consecutive_misses: { type: integer }
+        last_good_frame: { type: string, format: date-time, nullable: true }
+        diagnosis_hint:
+          type: string
+          enum: [coverage, power_outage, tamper_suspected, unknown]
+          description: >-
+            Heurística, NO conclusión. `tamper_suspected` cuando hay RSSI sano
+            junto con silencio o errores de checksum — es decir, cuando el enlace
+            físico está bien pero el dato no llega. Requiere confirmación humana
+            antes de cualquier acción.
+
+    Event:
+      type: object
+      required: [ts, event_id, severity, asset_id, code, message_es]
+      properties:
+        ts: { type: string, format: date-time }
+        event_id: { type: string, format: uuid }
+        severity:
+          type: string
+          enum: [info, warning, alarm, critical]
+        asset_id: { type: string }
+        asset_type: { type: string }
+        code:
+          type: string
+          example: THERM_HOTSPOT_HIGH
+        message_es: { type: string }
+        value: { type: number }
+        threshold: { type: number }
+        acknowledged: { type: boolean, default: false }
+
+    Birth:
+      type: object
+      required: [ts, publisher_id, metrics]
+      properties:
+        ts: { type: string, format: date-time }
+        publisher_id: { type: string }
+        scenario_id: { type: string }
+        seed: { type: integer }
+        contract_version: { type: string, const: "1.0.0" }
+        metrics:
+          type: array
+          description: Métricas que este publicador se compromete a publicar.
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              unit: { type: string }
+              asset_type: { type: string }
+
+    Death:
+      type: object
+      required: [ts, publisher_id]
+      properties:
+        ts: { type: string, format: date-time }
+        publisher_id: { type: string }
+        reason: { type: string }
+
+    SystemStatus:
+      type: object
+      properties:
+        ts: { type: string, format: date-time }
+        status: { type: string, enum: [ok, degraded, down] }
+        sim_time: { type: string, format: date-time }
+        time_factor: { type: number }
+        scenario_id: { type: string }
+        seed: { type: integer }
+        contract_version: { type: string }
+
+    RawFrame:
+      type: object
+      required: [ts, direction, hex]
+      properties:
+        ts: { type: string, format: date-time }
+        direction:
+          type: string
+          enum: [uplink, downlink]
+          description: >-
+            `uplink` = tarjeta → SiNaMed, 12 bytes.
+            `downlink` = SiNaMed → tarjeta, 8 bytes.
+        meter_serial: { type: string }
+        hex:
+          type: string
+          description: Trama completa en hexadecimal, bytes separados por espacio.
+          example: "04 20 FF 00 00 00 32 00 00 01 F4 B6"
+        checksum_valid: { type: boolean }
+        decode_error:
+          type: string
+          nullable: true
+          description: Presente solo si la decodificación falló.
+
+  messages:
+    ServiceSample:
+      name: ServiceSample
+      title: Muestra de servicio BT
+      payload: { $ref: "#/components/schemas/ServiceSample" }
+    TransformerSample:
+      name: TransformerSample
+      title: Muestra de transformador
+      payload: { $ref: "#/components/schemas/TransformerSample" }
+    FeederSample:
+      name: FeederSample
+      title: Muestra de alimentador
+      payload: { $ref: "#/components/schemas/FeederSample" }
+    LinkHealth:
+      name: LinkHealth
+      title: Salud del enlace
+      payload: { $ref: "#/components/schemas/LinkHealth" }
+    Event:
+      name: Event
+      title: Evento o alarma
+      payload: { $ref: "#/components/schemas/Event" }
+    Birth:
+      name: Birth
+      payload: { $ref: "#/components/schemas/Birth" }
+    Death:
+      name: Death
+      payload: { $ref: "#/components/schemas/Death" }
+    SystemStatus:
+      name: SystemStatus
+      payload: { $ref: "#/components/schemas/SystemStatus" }
+    RawFrame:
+      name: RawFrame
+      payload: { $ref: "#/components/schemas/RawFrame" }

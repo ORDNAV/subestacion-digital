@@ -1,0 +1,810 @@
+openapi: 3.1.0
+
+info:
+  title: Subestación Digital — API de Ingesta y Consulta
+  version: 1.0.0
+  summary: >-
+    Contrato REST para datos históricos y de catálogo de una subestación de
+    distribución simulada (División CFE Valle de México Norte).
+  description: |
+    ## Alcance
+
+    Esta API expone tres familias de recursos:
+
+    1. **Activos** (`/v1/assets/*`) — catálogo georreferenciado de subestación,
+       alimentadores, transformadores de distribución y servicios de baja tensión.
+       Cambia con poca frecuencia; es cacheable agresivamente.
+    2. **Series de tiempo** (`/v1/timeseries/*`) — histórico de mediciones por
+       activo, con agregación configurable del lado del servidor.
+    3. **Analítica** (`/v1/analytics/*`) — productos derivados: balance energético
+       por transformador y estado térmico estimado.
+
+    Los datos **en vivo** NO se sirven por esta API. Se publican por MQTT; ver
+    `asyncapi.yaml`. El patrón esperado del cliente web es:
+    cargar catálogo + histórico por REST al montar la vista, luego suscribirse a
+    MQTT para actualizaciones incrementales.
+
+    ## Estabilidad del contrato
+
+    Este documento está congelado en `1.0.0`. Cambios compatibles (campos nuevos
+    opcionales, endpoints nuevos) suben la versión menor. Cambios incompatibles
+    suben la mayor y se sirven en un prefijo de ruta nuevo (`/v2`). Ver
+    `CHANGELOG.md`.
+
+    ## Unidades
+
+    Todas las unidades son SI salvo las indicadas explícitamente. Energía en kWh,
+    potencia aparente en kVA, temperatura en °C. Consulta `/v1/meta/metrics` para
+    el catálogo autoritativo de métricas con sus unidades y rangos válidos.
+
+    ## Tiempo
+
+    Todas las marcas de tiempo son ISO 8601 con offset explícito. El sistema opera
+    internamente en UTC; la zona local de referencia es `America/Mexico_City`.
+
+  contact:
+    name: Proyecto Gemelo Digital — Geosistemas
+  license:
+    name: Propietario
+
+servers:
+  - url: http://localhost:8080
+    description: Desarrollo local (docker compose)
+  - url: http://{host}:{port}
+    description: Despliegue en red
+    variables:
+      host: { default: "sim-api" }
+      port: { default: "8080" }
+
+tags:
+  - name: assets
+    description: Catálogo georreferenciado de activos
+  - name: timeseries
+    description: Histórico de mediciones
+  - name: analytics
+    description: Balance energético y estado térmico
+  - name: health
+    description: Salud del enlace de comunicación
+  - name: meta
+    description: Metadatos y catálogo de métricas
+
+paths:
+
+  # ─────────────────────────── ACTIVOS ───────────────────────────
+
+  /v1/assets/topology:
+    get:
+      tags: [assets]
+      operationId: getTopology
+      summary: Grafo completo de la red, en una sola llamada
+      description: |
+        Devuelve la jerarquía completa subestación → alimentador → transformador →
+        servicio, más la geometría en GeoJSON. Pensado para que el visualizador 3D
+        construya la escena entera con una sola petición al montar.
+      responses:
+        "200":
+          description: Topología completa
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Topology" }
+
+  /v1/assets/substations:
+    get:
+      tags: [assets]
+      operationId: listSubstations
+      summary: Lista de subestaciones
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Substation" }
+
+  /v1/assets/substations/{substationId}:
+    get:
+      tags: [assets]
+      operationId: getSubstation
+      parameters:
+        - $ref: "#/components/parameters/SubstationId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Substation" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/assets/feeders:
+    get:
+      tags: [assets]
+      operationId: listFeeders
+      parameters:
+        - name: substation_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Feeder" }
+
+  /v1/assets/transformers:
+    get:
+      tags: [assets]
+      operationId: listTransformers
+      parameters:
+        - name: feeder_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Transformer" }
+
+  /v1/assets/services:
+    get:
+      tags: [assets]
+      operationId: listServices
+      description: |
+        Servicios de baja tensión. Cada uno corresponde a un medidor con Tarjeta
+        de Escalamiento CFE GWH00-79.
+      parameters:
+        - name: transformer_id
+          in: query
+          schema: { type: string }
+        - name: tariff
+          in: query
+          schema: { $ref: "#/components/schemas/Tariff" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Service" }
+
+  # ───────────────────────── SERIES DE TIEMPO ─────────────────────────
+
+  /v1/timeseries/{assetType}/{assetId}:
+    get:
+      tags: [timeseries]
+      operationId: getTimeseries
+      summary: Histórico de mediciones de un activo
+      description: |
+        Devuelve series alineadas en un solo objeto columnar (`index` + un arreglo
+        por métrica). El formato columnar reduce ~60% el tamaño del payload frente
+        a un arreglo de objetos, y se mapea directo a librerías de gráficas.
+
+        Si `agg` se omite se devuelven muestras crudas. El servidor rechaza
+        peticiones crudas que excedan `max_points` (por defecto 50 000) para
+        proteger tanto al servidor como al navegador; usa `agg` + `interval`.
+      parameters:
+        - $ref: "#/components/parameters/AssetType"
+        - $ref: "#/components/parameters/AssetId"
+        - name: metrics
+          in: query
+          required: true
+          description: Lista separada por comas. Ver `/v1/meta/metrics`.
+          schema: { type: string }
+          example: "load_kva,top_oil_c,ambient_c"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: agg
+          in: query
+          description: Función de agregación aplicada por bucket.
+          schema:
+            type: string
+            enum: [avg, min, max, sum, last, first]
+        - name: interval
+          in: query
+          description: Tamaño del bucket. Requerido si `agg` está presente.
+          schema:
+            type: string
+            enum: [1m, 5m, 15m, 1h, 6h, 1d]
+        - name: max_points
+          in: query
+          schema: { type: integer, default: 50000, maximum: 500000 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TimeseriesFrame" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413":
+          description: >-
+            El rango solicitado excede `max_points` sin agregación. Reintenta con
+            `agg` e `interval`.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+
+  /v1/timeseries/batch:
+    post:
+      tags: [timeseries]
+      operationId: getTimeseriesBatch
+      summary: Varias series en una sola petición
+      description: >-
+        Evita el problema N+1 cuando el visualizador necesita las mismas métricas
+        para muchos activos (p. ej. carga de los 6 transformadores).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchTimeseriesRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TimeseriesFrame" }
+
+  # ─────────────────────────── ANALÍTICA ───────────────────────────
+
+  /v1/analytics/energy-balance:
+    get:
+      tags: [analytics]
+      operationId: getEnergyBalance
+      summary: Balance energético por transformador
+      description: |
+        Producto central del sistema. Para cada transformador y cada intervalo:
+
+            pérdida = energía_entregada_MT − Σ energía_facturada_BT
+
+        La pérdida se descompone en una parte **técnica** estimada (I²R, calculada
+        del modelo con la carga observada) y un **residual no explicado**, que es
+        el indicador candidato de pérdida no técnica.
+
+        El residual NO es una acusación de robo: también absorbe error de medición,
+        medidores fuera de línea y desfase de sincronización. El campo
+        `confidence` pondera esos factores; trátalo como el filtro principal antes
+        de mostrar nada al usuario final.
+      parameters:
+        - name: transformer_id
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: interval
+          in: query
+          schema:
+            type: string
+            enum: [1h, 6h, 1d, 7d]
+            default: 1d
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EnergyBalance" }
+
+  /v1/analytics/thermal/{transformerId}:
+    get:
+      tags: [analytics]
+      operationId: getThermalState
+      summary: Estado térmico y pérdida de vida del aislamiento
+      description: |
+        Temperatura de aceite superior y de punto caliente según IEEE C57.91, más
+        la pérdida acumulada de vida del aislamiento.
+
+        `top_oil_source` distingue el caso medido del estimado. En la flota real
+        solo una muestra de transformadores lleva termopar; el resto se estima.
+        El visualizador **debe** representar esa diferencia visualmente — es el
+        argumento central del modelo physics-informed y no debe ocultarse.
+      parameters:
+        - name: transformerId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ThermalState" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─────────────────────────── SALUD ───────────────────────────
+
+  /v1/health/links:
+    get:
+      tags: [health]
+      operationId: getLinkHealth
+      summary: Salud del enlace celular de cada Tarjeta de Escalamiento
+      description: |
+        Un medidor que deja de reportar es ambiguo: puede ser falla de cobertura o
+        manipulación. Este endpoint expone las señales crudas para que el operador
+        (o un modelo) desambigüe. Es el primer modo de falla implementado del
+        sistema.
+      parameters:
+        - name: transformer_id
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { $ref: "#/components/schemas/LinkState" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/LinkHealth" }
+
+  /v1/health/system:
+    get:
+      tags: [health]
+      operationId: getSystemHealth
+      summary: Estado del simulador y del pipeline
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemHealth" }
+
+  # ─────────────────────────── META ───────────────────────────
+
+  /v1/meta/metrics:
+    get:
+      tags: [meta]
+      operationId: listMetrics
+      summary: Catálogo autoritativo de métricas
+      description: >-
+        Fuente única de verdad para nombres, unidades, rangos y etiquetas de
+        despliegue. El visualizador debe leer de aquí en lugar de codificar
+        unidades y etiquetas a mano.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/MetricDefinition" }
+
+components:
+
+  parameters:
+    SubstationId:
+      name: substationId
+      in: path
+      required: true
+      schema: { type: string }
+      example: SE-VMN-01
+    AssetType:
+      name: assetType
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [substation, feeder, transformer, service]
+    AssetId:
+      name: assetId
+      in: path
+      required: true
+      schema: { type: string }
+      example: TR-VMN-0142-03
+    From:
+      name: from
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+      example: "2026-04-01T00:00:00-06:00"
+    To:
+      name: to
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+      example: "2026-06-30T23:59:59-06:00"
+
+  responses:
+    NotFound:
+      description: Recurso no encontrado
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    BadRequest:
+      description: Petición inválida
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+
+    # ── Geografía ──
+
+    Point:
+      type: object
+      description: Punto GeoJSON, WGS84, orden [lon, lat].
+      required: [type, coordinates]
+      properties:
+        type: { type: string, const: Point }
+        coordinates:
+          type: array
+          minItems: 2
+          maxItems: 3
+          items: { type: number }
+          example: [-99.1780, 19.4850]
+
+    LineString:
+      type: object
+      required: [type, coordinates]
+      properties:
+        type: { type: string, const: LineString }
+        coordinates:
+          type: array
+          items:
+            type: array
+            minItems: 2
+            items: { type: number }
+
+    # ── Enumeraciones ──
+
+    CfeDivision:
+      type: string
+      description: >-
+        División CFE. Los códigos corresponden al primer dígito del byte de índice
+        de la trama GWH00-79 (Tabla 4 de la especificación).
+      enum:
+        - VALLE_DE_MEXICO_NORTE
+        - VALLE_DE_MEXICO_CENTRO
+        - VALLE_DE_MEXICO_SUR
+        - BAJA_CALIFORNIA
+        - CENTRO_OCCIDENTE
+        - CENTRO_SUR
+        - ORIENTE
+        - SURESTE
+        - BAJIO
+        - GOLFO_CENTRO
+        - CENTRO_ORIENTE
+
+    Tariff:
+      type: string
+      description: Tarifa CFE aplicable al servicio.
+      enum: [T1, DAC, PDBT, GDBT]
+
+    MeterTechnology:
+      type: string
+      description: >-
+        Tecnología del medidor, correspondiente al segundo dígito del byte de
+        índice GWH00-79 (Tabla 5).
+      enum:
+        - MONOFASICO_GWH0009
+        - BIFASICO_GWH0009
+        - TRIFASICO_GWH0009
+        - MONOFASICO_GWH0034
+        - BIFASICO_GWH0034
+
+    LinkState:
+      type: string
+      enum: [online, degraded, offline, never_seen]
+
+    TopOilSource:
+      type: string
+      description: >-
+        `measured` = termopar físico instalado. `estimated` = inferido por el
+        modelo térmico a partir de carga y ambiente.
+      enum: [measured, estimated]
+
+    Severity:
+      type: string
+      enum: [info, warning, alarm, critical]
+
+    # ── Activos ──
+
+    Substation:
+      type: object
+      required: [id, name, division, hv_kv, mv_kv, location]
+      properties:
+        id: { type: string, example: SE-VMN-01 }
+        name: { type: string, example: "SE Azcapotzalco" }
+        division: { $ref: "#/components/schemas/CfeDivision" }
+        hv_kv: { type: number, example: 115 }
+        mv_kv: { type: number, example: 23 }
+        capacity_mva: { type: number, example: 60 }
+        location: { $ref: "#/components/schemas/Point" }
+        elevation_m: { type: number, example: 2240 }
+
+    Feeder:
+      type: object
+      required: [id, substation_id, name, nominal_kv]
+      properties:
+        id: { type: string, example: ALM-VMN-0142 }
+        substation_id: { type: string }
+        name: { type: string }
+        nominal_kv: { type: number, example: 23 }
+        geometry: { $ref: "#/components/schemas/LineString" }
+
+    Transformer:
+      type: object
+      required: [id, feeder_id, name, rating_kva, location]
+      properties:
+        id: { type: string, example: TR-VMN-0142-03 }
+        feeder_id: { type: string }
+        name: { type: string }
+        rating_kva:
+          type: number
+          description: Capacidad nominal. Valores típicos CFE poste-montado.
+          example: 112.5
+        primary_kv: { type: number, example: 23 }
+        secondary_v: { type: number, example: 220 }
+        cooling_class:
+          type: string
+          enum: [ONAN, ONAF, OFAF]
+          default: ONAN
+        install_date: { type: string, format: date }
+        has_top_oil_sensor:
+          type: boolean
+          description: >-
+            Si es `true`, este activo forma parte de la muestra instrumentada que
+            provee ground truth para el entrenamiento del modelo térmico.
+        location: { $ref: "#/components/schemas/Point" }
+        service_count: { type: integer }
+
+    Service:
+      type: object
+      required: [id, transformer_id, meter_serial, tariff, location]
+      properties:
+        id: { type: string, example: SRV-VMN-0142-03-017 }
+        transformer_id: { type: string }
+        meter_serial:
+          type: string
+          description: >-
+            Número de medidor, 6 caracteres ASCII, tal como lo reporta la trama de
+            Estado 1 de GWH00-79.
+          example: "T42B75"
+        rpu:
+          type: string
+          description: Registro Permanente de Usuario (identificador comercial CFE).
+        tariff: { $ref: "#/components/schemas/Tariff" }
+        meter_technology: { $ref: "#/components/schemas/MeterTechnology" }
+        contracted_kw: { type: number }
+        location: { $ref: "#/components/schemas/Point" }
+
+    Topology:
+      type: object
+      required: [generated_at, substations, feeders, transformers, services]
+      properties:
+        generated_at: { type: string, format: date-time }
+        scenario_id:
+          type: string
+          description: Identificador del escenario de simulación que produjo esta red.
+        seed:
+          type: integer
+          description: >-
+            Semilla PRNG. Con el mismo `scenario_id` y `seed` la topología y los
+            datos son reproducibles bit a bit.
+        substations:
+          type: array
+          items: { $ref: "#/components/schemas/Substation" }
+        feeders:
+          type: array
+          items: { $ref: "#/components/schemas/Feeder" }
+        transformers:
+          type: array
+          items: { $ref: "#/components/schemas/Transformer" }
+        services:
+          type: array
+          items: { $ref: "#/components/schemas/Service" }
+
+    # ── Series de tiempo ──
+
+    TimeseriesFrame:
+      type: object
+      description: |
+        Formato columnar. `index[i]` corresponde a `series[m][i]` para toda métrica
+        `m`. Los huecos se representan con `null`, nunca se omiten ni se rellenan —
+        distinguir "sin dato" de "cero" es crítico para el balance energético.
+      required: [asset_type, asset_id, index, series]
+      properties:
+        asset_type: { type: string }
+        asset_id: { type: string }
+        agg: { type: string, nullable: true }
+        interval: { type: string, nullable: true }
+        index:
+          type: array
+          items: { type: string, format: date-time }
+        series:
+          type: object
+          additionalProperties:
+            type: array
+            items: { type: number, nullable: true }
+          example:
+            load_kva: [42.1, 45.8, null, 51.2]
+            top_oil_c: [58.2, 60.1, 61.4, 63.9]
+        units:
+          type: object
+          additionalProperties: { type: string }
+          example: { load_kva: kVA, top_oil_c: "degC" }
+        truncated:
+          type: boolean
+          description: >-
+            `true` si el resultado se recortó por `max_points`. El cliente debe
+            avisar al usuario en lugar de mostrar una serie incompleta como si
+            estuviera completa.
+
+    BatchTimeseriesRequest:
+      type: object
+      required: [assets, metrics, from, to]
+      properties:
+        assets:
+          type: array
+          items:
+            type: object
+            required: [asset_type, asset_id]
+            properties:
+              asset_type: { type: string }
+              asset_id: { type: string }
+        metrics:
+          type: array
+          items: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        agg: { type: string }
+        interval: { type: string }
+
+    # ── Analítica ──
+
+    EnergyBalance:
+      type: object
+      required:
+        [transformer_id, period_start, period_end, energy_in_kwh,
+         energy_billed_kwh, loss_kwh, loss_pct, confidence]
+      properties:
+        transformer_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        energy_in_kwh:
+          type: number
+          description: Energía medida en el lado de media tensión del transformador.
+        energy_billed_kwh:
+          type: number
+          description: Suma de la energía reportada por todos los servicios aguas abajo.
+        loss_kwh: { type: number }
+        loss_pct: { type: number }
+        technical_loss_kwh:
+          type: number
+          description: Pérdida I²R estimada del modelo con la carga observada.
+        unexplained_kwh:
+          type: number
+          description: >-
+            `loss_kwh − technical_loss_kwh`. Indicador candidato de pérdida no
+            técnica. Interpretar siempre junto con `confidence`.
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: >-
+            Penaliza medidores fuera de línea, cobertura parcial del intervalo y
+            desfase de sincronización. Por debajo de 0.7 el residual no es
+            accionable.
+        services_total: { type: integer }
+        services_reporting: { type: integer }
+
+    ThermalState:
+      type: object
+      required: [transformer_id, index, top_oil_c, hotspot_c, top_oil_source]
+      properties:
+        transformer_id: { type: string }
+        index:
+          type: array
+          items: { type: string, format: date-time }
+        ambient_c:
+          type: array
+          items: { type: number, nullable: true }
+        load_pu:
+          type: array
+          items: { type: number, nullable: true }
+        top_oil_c:
+          type: array
+          items: { type: number, nullable: true }
+        hotspot_c:
+          type: array
+          items: { type: number, nullable: true }
+        top_oil_source: { $ref: "#/components/schemas/TopOilSource" }
+        aging_factor:
+          type: array
+          description: Factor de aceleración de envejecimiento (F_AA), IEEE C57.91.
+          items: { type: number, nullable: true }
+        loss_of_life_hours:
+          type: number
+          description: Pérdida de vida acumulada del aislamiento en el periodo.
+        model_version:
+          type: string
+          description: >-
+            Versión del modelo térmico que produjo las estimaciones. Necesaria para
+            reproducibilidad cuando el modelo se reentrene.
+
+    # ── Salud ──
+
+    LinkHealth:
+      type: object
+      required: [service_id, state, last_seen]
+      properties:
+        service_id: { type: string }
+        meter_serial: { type: string }
+        transformer_id: { type: string }
+        state: { $ref: "#/components/schemas/LinkState" }
+        last_seen: { type: string, format: date-time, nullable: true }
+        rssi_dbm:
+          type: number
+          nullable: true
+          description: Potencia de señal celular reportada por la tarjeta.
+        frames_expected_24h: { type: integer }
+        frames_received_24h: { type: integer }
+        frame_loss_pct: { type: number }
+        checksum_errors_24h:
+          type: integer
+          description: >-
+            Tramas recibidas con CheckSum8 2s-complement inválido. Un valor alto
+            con RSSI bueno es sospechoso de manipulación, no de cobertura.
+        consecutive_misses: { type: integer }
+
+    SystemHealth:
+      type: object
+      properties:
+        status: { type: string, enum: [ok, degraded, down] }
+        sim_time: { type: string, format: date-time }
+        wall_time: { type: string, format: date-time }
+        time_factor:
+          type: number
+          description: Aceleración temporal del simulador. 1.0 = tiempo real.
+        scenario_id: { type: string }
+        seed: { type: integer }
+        components:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              status: { type: string }
+              detail: { type: string }
+              last_ok: { type: string, format: date-time }
+
+    MetricDefinition:
+      type: object
+      required: [key, unit, asset_types, label_es]
+      properties:
+        key: { type: string, example: top_oil_c }
+        label_es: { type: string, example: "Temperatura de aceite superior" }
+        label_en: { type: string }
+        unit: { type: string, example: degC }
+        asset_types:
+          type: array
+          items: { type: string }
+        source:
+          type: string
+          enum: [gwh0079, dnp3, derived, model]
+          description: Origen del dato. `model` indica una estimación, no una medición.
+        valid_min: { type: number, nullable: true }
+        valid_max: { type: number, nullable: true }
+        description_es: { type: string }
