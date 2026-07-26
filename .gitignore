@@ -1,0 +1,56 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+venv/
+.venv/
+env/
+
+# ── Pruebas y cobertura ──
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# ── Editores ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Sistema operativo ──
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Salidas de simulación ──
+#
+# Los datos GENERADOS no se versionan: se reproducen exactamente con el mismo
+# `scenario_id` y `seed`. Versionarlos sería redundante y haría crecer el repo
+# sin aportar nada.
+#
+# Los datos de ENTRADA (REDMET) sí se versionan. Ver data/climate/README.md.
+out/
+runs/
+*.parquet
+*.duckdb
+ground_truth.json
+
+# ── Secretos ──
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+mosquitto/passwd
+deploy/certs/

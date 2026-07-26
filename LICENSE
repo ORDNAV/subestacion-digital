@@ -1,0 +1,47 @@
+LICENCIA PROPIETARIA — TODOS LOS DERECHOS RESERVADOS
+
+Copyright (c) 2026 Gero Ordnav
+
+Este software y su documentación asociada ("el Software") son propiedad
+exclusiva del titular del copyright. Se prohíbe el uso, copia, modificación,
+fusión, publicación, distribución, sublicencia o venta del Software sin
+autorización previa y por escrito del titular.
+
+EL SOFTWARE SE PROPORCIONA "TAL CUAL", SIN GARANTÍA DE NINGÚN TIPO, EXPRESA O
+IMPLÍCITA, INCLUIDAS ENTRE OTRAS LAS GARANTÍAS DE COMERCIABILIDAD, IDONEIDAD
+PARA UN FIN DETERMINADO Y NO INFRACCIÓN.
+
+
+────────────────────────────────────────────────────────────────────────────
+MATERIAL DE TERCEROS
+────────────────────────────────────────────────────────────────────────────
+
+Este repositorio incorpora o hace referencia a material de terceros que
+conserva sus propios términos:
+
+1. DATOS METEOROLÓGICOS — data/climate/*.xls
+
+   Red de Meteorología y Radiación Solar (REDMET), Sistema de Monitoreo
+   Atmosférico de la Ciudad de México (SIMAT), Secretaría del Medio Ambiente
+   del Gobierno de la Ciudad de México.
+
+   Publicados como datos abiertos en https://datos.cdmx.gob.mx/dataset/redmet
+   Se redistribuyen con atribución. Ver data/climate/README.md.
+
+2. ESPECIFICACIONES CFE
+
+   CFE GWH00-79 y CFE GWH00-34 son especificaciones públicas de la Comisión
+   Federal de Electricidad, disponibles en el portal LAPEM.
+
+   Este repositorio NO reproduce dichos documentos. Contiene una
+   implementación independiente derivada de su lectura, con las referencias
+   correspondientes.
+
+   La conformidad con las especificaciones no está certificada por CFE.
+   Ver docs/05-protocolo-gwh0079.md para el estado real de conformidad y los
+   puntos pendientes de confirmación con LAPEM.
+
+3. NORMAS TÉCNICAS REFERENCIADAS
+
+   IEEE C57.91 e IEEE 1815 (DNP3) son normas con copyright del IEEE. Este
+   repositorio las referencia pero no reproduce su contenido.
