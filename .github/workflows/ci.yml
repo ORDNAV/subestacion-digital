@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  pruebas:
+    name: Pruebas (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 es el mínimo soportado; 3.12 es el objetivo de despliegue.
+        python: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio xlrd aiomqtt amqtt
+
+      - name: Simulador
+        working-directory: sim
+        env:
+          PYTHONPATH: src
+        run: python -m pytest tests/ -q --tb=short
+
+      - name: Gateway
+        working-directory: gateway
+        env:
+          PYTHONPATH: src:../sim/src
+        run: python -m pytest tests/ -q --tb=short
+
+  conformidad:
+    name: Conformidad GWH00-79
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install pytest
+
+      # Se ejecuta como paso propio y con nombre visible porque es la prueba
+      # que sostiene la credibilidad del proyecto ante CFE: valida el codec
+      # contra el único vector de prueba que publica la especificación.
+      # Si esto falla, nada aguas abajo es confiable.
+      - name: Vector oficial de la especificación (sección 5.4.2)
+        working-directory: sim
+        env:
+          PYTHONPATH: src
+        run: python -m pytest tests/test_gwh0079_conformance.py -v --tb=long
+
+  contratos:
+    name: Validez de los contratos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      # Los contratos están congelados y el equipo web desarrolla contra ellos.
+      # Un YAML malformado o una versión mal editada rompería su integración
+      # sin que ninguna prueba de Python lo detectara.
+      - name: YAML bien formado y versiones presentes
+        run: |
+          python - <<'PY'
+          import sys, yaml
+          fallos = []
+          for archivo, minimo in (("contracts/openapi.yaml", "1.0.0"),
+                                  ("contracts/asyncapi.yaml", "1.1.0")):
+              try:
+                  doc = yaml.safe_load(open(archivo, encoding="utf-8"))
+              except Exception as exc:
+                  fallos.append(f"{archivo}: no parsea — {exc}")
+                  continue
+              version = doc.get("info", {}).get("version")
+              if not version:
+                  fallos.append(f"{archivo}: sin info.version")
+              else:
+                  print(f"{archivo}: version {version} (mínimo esperado {minimo})")
+          if fallos:
+              print("\n".join(fallos), file=sys.stderr)
+              sys.exit(1)
+          print("Contratos OK")
+          PY
+
+      - name: Enlaces internos de la documentación
+        run: |
+          python - <<'PY'
+          import re, pathlib, sys
+          d = pathlib.Path("docs")
+          archivos = {f.name for f in d.glob("*.md")}
+          anclas = {f.name: set(re.findall(r'<a id="([^"]+)"></a>', f.read_text(encoding="utf-8")))
+                    for f in d.glob("*.md")}
+          rotos = []
+          for f in sorted(d.glob("*.md")):
+              for enlace in re.findall(r'\]\((\d\d-[^)]+\.md(?:#[^)]+)?)\)', f.read_text(encoding="utf-8")):
+                  destino, _, ancla = enlace.partition("#")
+                  if destino not in archivos:
+                      rotos.append(f"{f.name} -> {destino} (archivo inexistente)")
+                  elif ancla and ancla not in anclas[destino]:
+                      rotos.append(f"{f.name} -> {destino}#{ancla} (ancla inexistente)")
+          if rotos:
+              print("Enlaces rotos:\n  " + "\n  ".join(rotos), file=sys.stderr)
+              sys.exit(1)
+          print("Enlaces internos OK")
+          PY
+
+  docker:
+    name: Construcción de imágenes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validar docker-compose
+        run: docker compose config --quiet
+
+      - name: Construir simulador
+        run: docker build -f deploy/Dockerfile.sim -t sd-sim:ci .
+
+      - name: Construir gateway
+        run: docker build -f deploy/Dockerfile.gateway -t sd-gateway:ci .
