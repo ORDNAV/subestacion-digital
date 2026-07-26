@@ -1,0 +1,74 @@
+# Subestación Digital — pila de simulación e ingesta.
+#
+#   docker compose up
+#
+# Puertos expuestos al host:
+#   1883  MQTT sobre TCP        gateways, historiadores, clientes nativos
+#   9001  MQTT sobre WebSocket  EL QUE USA EL VISUALIZADOR WEB
+#  20079  GWH00-79              flujo de tramas del simulador
+#
+# El visualizador debe conectarse al 9001. MQTT sobre TCP puro no es alcanzable
+# desde un navegador: el navegador no expone sockets crudos.
+
+services:
+
+  broker:
+    image: eclipse-mosquitto:2
+    container_name: sd-broker
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./deploy/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - broker-data:/mosquitto/data
+    healthcheck:
+      # `mosquitto_sub -E` se conecta, se suscribe y sale de inmediato: es la
+      # forma barata de comprobar que el broker acepta sesiones de verdad, y no
+      # solo que el puerto está abierto.
+      test: ["CMD", "mosquitto_sub", "-h", "localhost", "-t", "$$SYS/#", "-E", "-W", "3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  simulator:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.sim
+    container_name: sd-simulator
+    ports:
+      - "20079:20079"
+    environment:
+      # 900 = un intervalo de reporte de 15 min cada segundo de reloj de pared.
+      # Con 1.0 corre en tiempo real.
+      SIM_TIME_FACTOR: "${SIM_TIME_FACTOR:-900}"
+      SIM_START: "${SIM_START:-2025-01-01T00:00:00-06:00}"
+      SIM_MODE: "operator"
+      SIM_HOST: "0.0.0.0"
+      SIM_PORT: "20079"
+    volumes:
+      # Los .xls de REDMET viven fuera de la imagen: son datos, no código, y
+      # sustituirlos por otro año no debe requerir reconstruir nada.
+      - ./data:/app/data:ro
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.gateway
+    container_name: sd-gateway
+    depends_on:
+      broker:
+        condition: service_healthy
+      simulator:
+        condition: service_started
+    environment:
+      SOURCE_HOST: "simulator"
+      SOURCE_PORT: "20079"
+      BROKER_HOST: "broker"
+      BROKER_PORT: "1883"
+    restart: unless-stopped
+
+volumes:
+  broker-data:

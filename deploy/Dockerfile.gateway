@@ -1,0 +1,7 @@
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir aiomqtt==2.5.1
+COPY sim/src /app/sim/src
+COPY gateway/src /app/gateway/src
+ENV PYTHONPATH=/app/sim/src:/app/gateway/src PYTHONUNBUFFERED=1
+CMD ["python", "-m", "gwgateway.runner"]
